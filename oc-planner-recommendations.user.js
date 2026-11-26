@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AskeLadds OC Planner Recommendations
 // @namespace    https://askeladds.local/oc-planner
-// @version      0.2.82
+// @version      0.2.83
 // @description  Inline personal OC recommendations on Torn's organized crimes page.
 // @author       AskeLadds
 // @downloadURL  https://raw.githubusercontent.com/Grussniffer/askelads-oc-planner/main/oc-planner-recommendations.user.js
@@ -25,7 +25,7 @@
 	"use strict";
 
 	const BACKEND_BASE_URL = "https://backend.grusmedia.no";
-	const SCRIPT_VERSION = "0.2.82";
+	const SCRIPT_VERSION = "0.2.83";
 	const PAYLOAD_CACHE_VERSION = 15;
 	const PLANNING_TURN_SECONDS = 24 * 3600;
 	const DEFAULT_PLANNING_QUEUE_LIMIT_HOURS = 48;
@@ -151,6 +151,9 @@
 	let effectiveJoinedPlanningDoneAt = new Map();
 	let queueFallbackRoles = new Map();
 	let queueUnlockTimer;
+	let liveCprView;
+	const getEffectivePayload = () => liveCprView && liveCprView.source === state.lastPayload
+		? liveCprView.payload : state.lastPayload;
 
 	addStyle(`
 		[${QUEUE_LOCK_ATTRIBUTE}], [${CPR_LOCK_ATTRIBUTE}] {
@@ -1478,7 +1481,10 @@
 		}
 		state.lastPayload = { ...cached.payload, factionId };
 		state.lastCheckedAt = Number(cached.checkedAt || 0);
-		state.snapshotRevision = String(cached.snapshotRevision || "");
+		// A previous version cached only instance-specific eligibility. Keep its
+		// guidance until the next scheduled check, then request the full saved snapshot.
+		const needsCatalogue = cached.payload.cprMemberStatus === "ready" && !cached.payload.liveCprCatalogue;
+		state.snapshotRevision = needsCatalogue ? "" : String(cached.snapshotRevision || "");
 		state.usingCachedPayload = true;
 		return true;
 	};
@@ -1540,6 +1546,7 @@
 	};
 
 	const removePanel = () => {
+		liveCprView = undefined;
 		document.getElementById(PANEL_ID)?.remove();
 		clearRecommendationJoinCues();
 		clearRecommendationHighlights();
@@ -1688,13 +1695,14 @@
 		element?.closest("[class*='wrapper'], [class*='slot'], [class*='Slot'], li, tr, [role='row']") ||
 		element || null;
 
-	const getRoleTitleText = (element) => {
+	const getRoleDisplayTitle = (element) => {
 		const title = element?.querySelector?.("[class*='title']") || element;
-		if (!title?.querySelector("[class*='successChance___']")) return normalizeRoleName(title?.textContent);
+		if (!title?.querySelector("[class*='successChance___']")) return title?.textContent?.trim() || "";
 		const label = title.cloneNode(true);
 		label.querySelectorAll("[class*='successChance___']").forEach(chance => chance.remove());
-		return normalizeRoleName(label.textContent);
+		return label.textContent.trim();
 	};
+	const getRoleTitleText = (element) => normalizeRoleName(getRoleDisplayTitle(element));
 
 	const findExactRoleTitleElement = (scope, recommendation, strict = false) => {
 		const roleTerms = getRoleTerms(recommendation);
@@ -2061,9 +2069,77 @@
 		return null;
 	};
 
+	// Overlay only slots Torn positively identifies. An absent card may simply
+	// be filtered or an unopened accordion, so its saved openings still count.
+	const mergeLiveCprCards = (payload, cards) => {
+		const saved = new Map();
+		for (const slot of payload.cprEligibleSlots) saved.set(queueRoleKey(slot), { status: "eligible", slot });
+		for (const slot of payload.cprIneligibleSlots) saved.set(queueRoleKey(slot), { status: "outside", slot });
+		for (const slot of payload.cprMissingSlots || []) saved.set(queueRoleKey(slot), { status: slot.status, slot });
+		const openings = new Map(saved);
+		const observed = new Set();
+		const candidates = new Map((payload.sortEligibleSlots || []).map(slot => [queueRoleKey(slot), slot]));
+		for (const card of cards) {
+			for (const role of card.slots) {
+				if (role.occupancy === "unknown") continue;
+				const input = { crimeId: card.crimeId, crimeName: card.crimeName, difficulty: card.difficulty, position: role.position, cpr: role.cpr };
+				const key = queueRoleKey(input);
+				observed.add(key);
+				candidates.delete(key);
+				if (role.occupancy === "occupied") {
+					openings.delete(key);
+					continue;
+				}
+				const previous = saved.get(key);
+				// An exact decision for this instance already includes its own
+				// impact and limits. New or previously unknown slots need a lookup.
+				const entry = previous?.status === "eligible" || previous?.status === "outside"
+					? previous : getLiveCprSlot(payload, input) || previous;
+				if (!entry) continue;
+				openings.set(key, entry);
+				if (entry.status === "eligible") candidates.set(key, { ...entry.slot, savedOpen: true });
+			}
+		}
+		if (!observed.size) return payload;
+		const slots = [...openings.values()];
+		const eligible = slots.filter(item => item.status === "eligible").map(item => item.slot);
+		const outside = slots.filter(item => item.status === "outside").map(item => item.slot);
+		const sortedCandidates = [...candidates.values()];
+		return {
+			...payload,
+			cprEligibleSlots: eligible, cprIneligibleSlots: outside, cprIneligibleCount: outside.length,
+			cprMissingCount: slots.filter(item => item.status === "missingCpr").length,
+			cprMissingLimitsCount: slots.filter(item => item.status === "missingLimits").length,
+			cprOpenSlotCount: slots.length, liveObservedRoleCount: observed.size,
+			sortEligibleSlots: sortedCandidates,
+			queueFallbackCandidates: payload.allowPlanningQueueFallback ? sortedCandidates : [],
+		};
+	};
+
+	const syncLiveCprView = () => {
+		if (!isForegroundOcView() || !state.active || !isOcCrimesPage()) return;
+		const source = state.lastPayload;
+		if (!source?.liveCprCatalogue || source.noPlan || source.recommendationMode !== "cpr" || source.cprMemberStatus !== "ready") {
+			liveCprView = undefined;
+			return;
+		}
+		const cards = readLiveCprCards();
+		if (state.takenRecommendationKeys.size) {
+			for (const card of cards) {
+				for (const role of card.slots) {
+					if (role.occupancy === "open") state.takenRecommendationKeys.delete(
+						getRecommendationKey({ crimeId: card.crimeId, position: role.position }));
+				}
+			}
+		}
+		const signature = JSON.stringify(cards);
+		if (liveCprView?.source === source && liveCprView.signature === signature) return;
+		liveCprView = { source, signature, payload: mergeLiveCprCards(source, cards) };
+	};
+
 	const getNativeRoleStates = () => {
 		const states = new Map();
-		const payload = state.lastPayload;
+		const payload = getEffectivePayload();
 		if (!payload) return states;
 		if (payload.recommendationMode === "cpr") {
 			for (const slot of payload.cprEligibleSlots || []) {
@@ -2149,7 +2225,7 @@
 	};
 
 	const sortEligibleCandidates = () => {
-		const payload = state.lastPayload;
+		const payload = getEffectivePayload();
 		if (!payload || payload.noPlan) return [];
 		return [...(payload.sortEligibleSlots || []), ...(payload.recommendationMode === "cpr"
 			? [...(payload.cprEligibleSlots || []), ...(payload.queueFallbackCandidates || [])]
@@ -2169,7 +2245,7 @@
 		const nativeDisabled = ownNotice?.attribute ? ownNotice.previousAriaDisabled : button.getAttribute("aria-disabled");
 		return nativeDisabled !== "true";
 	});
-	const crimeDifficulty = (card, id, candidates) => {
+	const crimeDifficulty = (card, id, candidates, knownName) => {
 		const valid = value => typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 10;
 		const saved = state.lastPayload?.crimeSortInfoById?.[id]?.difficulty;
 		if (valid(saved)) return saved;
@@ -2180,6 +2256,12 @@
 			const value = element.getAttribute("data-difficulty") || element.getAttribute("data-tier");
 			const match = value?.match(/^\d{1,2}$/) || element.textContent?.trim().match(/^(?:tier\s+)?(\d{1,2})(?:\s*\/\s*10)?$/i);
 			const tier = match ? Number(match[1] || match[0]) : undefined;
+			if (valid(tier)) return tier;
+		}
+		const catalogue = state.lastPayload?.liveCprCatalogue;
+		if (catalogue) {
+			const name = normalizeCrimeName(knownName ?? readLiveCrimeName(card, catalogue));
+			const tier = Object.hasOwn(catalogue, name) && catalogue[name]?.difficulty;
 			if (valid(tier)) return tier;
 		}
 		return undefined;
@@ -2243,7 +2325,7 @@
 		const candidates = sortEligibleCandidates();
 		const joinableFirst = state.sortMode === "joinable";
 		const roleStates = joinableFirst ? getNativeRoleStates() : new Map();
-		const cprCandidates = joinableFirst ? sortCprCandidates(state.lastPayload) : [];
+		const cprCandidates = joinableFirst ? sortCprCandidates(getEffectivePayload()) : [];
 		const now = Math.floor(Date.now() / 1000);
 		for (const [parent, group] of groups) {
 			if (group.length < 2 || new Set(group.map(entry => entry.item)).size !== group.length) continue;
@@ -2421,12 +2503,12 @@
 	// Keep Torn's native disabled property under its own control. A captured
 	// click also covers keyboard activation and role="button" controls.
 	window.addEventListener("click", (event) => {
-		if (!state.active || !isOcCrimesPage() || document.visibilityState === "hidden") return;
+		if (!state.active || !isForegroundOcView() || !isOcCrimesPage()) return;
 		const button = event.target?.closest?.("button, [role='button']");
 		if (!button || !isJoinControl(button) || isInsidePanel(button)) return;
 		refreshEffectiveQueueLocks();
 		// Torn can replace a role between observer runs. Check a newly inserted
-		// Join against the current snapshot before it has an inline marker.
+		// Join against the current role and rules before it has an inline marker.
 		const nearbyId = button.closest("[data-crime-id], [data-crimeid], [data-oc-id]");
 		const crimeId = nearbyId ? getElementCrimeId(nearbyId) : getCurrentPageCrimeId();
 		for (const { slot, attribute } of getNativeRoleStates().values()) {
@@ -2683,6 +2765,18 @@
 		window.setTimeout(syncRecommendationJoinCues, 0);
 	};
 
+	const cprDiagnostics = (payload) => payload?.recommendationMode === "cpr" ? {
+		memberStatus: payload.cprMemberStatus || null,
+		openRoles: Number(payload.cprOpenSlotCount || 0),
+		eligibleRoles: Number(payload.cprEligibleSlots?.length || 0),
+		outsideLimits: Number(payload.cprIneligibleCount || 0),
+		missingCpr: Number(payload.cprMissingCount || 0),
+		missingLimits: Number(payload.cprMissingLimitsCount || 0),
+		rolesReadOnTorn: payload.liveObservedRoleCount || 0,
+		snapshotSource: payload.snapshotSource || null,
+		snapshotGeneratedAt: payload.cprSnapshotGeneratedAt || payload.snapshotGeneratedAt || null,
+	} : null;
+
 	const buildDiagnostics = () => JSON.stringify({
 		scriptVersion: SCRIPT_VERSION,
 		latestScriptVersion: state.latestScriptVersion || null,
@@ -2703,16 +2797,7 @@
 		panelMounted: !!document.getElementById(PANEL_ID)?.isConnected,
 		currentPageCrimeId: getCurrentPageCrimeId() || null,
 		recommendationCount: Number(state.lastPayload?.recommendations?.length || 0),
-		cprEligibility: state.lastPayload?.recommendationMode === "cpr" ? {
-			memberStatus: state.lastPayload.cprMemberStatus || null,
-			openRoles: Number(state.lastPayload.cprOpenSlotCount || 0),
-			eligibleRoles: Number(state.lastPayload.cprEligibleSlots?.length || 0),
-			outsideLimits: Number(state.lastPayload.cprIneligibleCount || 0),
-			missingCpr: Number(state.lastPayload.cprMissingCount || 0),
-			missingLimits: Number(state.lastPayload.cprMissingLimitsCount || 0),
-			snapshotSource: state.lastPayload.snapshotSource || null,
-			snapshotGeneratedAt: state.lastPayload.cprSnapshotGeneratedAt || state.lastPayload.snapshotGeneratedAt || null,
-		} : null,
+		cprEligibility: cprDiagnostics(getEffectivePayload()),
 		noPlanReason: state.lastPayload?.noPlanReason || null,
 		error: state.error || null,
 	}, null, 2);
@@ -2752,12 +2837,12 @@
 		window.setTimeout(() => render(), 0);
 	};
 
-	const getRoleOccupant = (roleElement, expandScope = true) => {
+	const getRoleOccupant = (roleElement, expandScope = true, visibleOnly = false) => {
 		if (!roleElement) return null;
 		const roleScope = (expandScope && roleElement.closest?.("[class*='wrapper'], [class*='Wrapper']")) || roleElement;
 		const selector =
 			"a[href*='profiles.php'], a[href*='XID='], [class*='userName'], [class*='UserName'], [class*='username'], [class*='memberName'], [class*='MemberName'], [class*='playerName']";
-		const element = roleScope.querySelector(selector);
+		const element = visibleOnly ? [...roleScope.querySelectorAll(selector)].find(liveCardElementVisible) : roleScope.querySelector(selector);
 		if (!element || element.closest?.("[class*='slotHeader']")) return null;
 		const href = element.getAttribute?.("href") || element.closest?.("a[href]")?.getAttribute("href") || "";
 		const idMatch = href.match(/[?&#](?:XID|userI?d|playerI?d)=(\d+)/i);
@@ -2765,6 +2850,90 @@
 			id: Number(idMatch?.[1] || 0),
 			name: String(element.textContent || "").trim(),
 		};
+	};
+
+	const liveCardElementVisible = element => isVisibleElement(element) &&
+		!element.closest("[hidden], [aria-hidden='true']") && getComputedStyle(element).visibility === "visible";
+
+	const crimeNameSelector = "h1,h2,h3,h4,h5,h6,[class*='panelTitle___'],[class*='scenarioName___'],[class*='crimeName___'],[class*='title___']";
+	const readLiveCrimeName = (card, catalogue) => {
+		const explicit = card.getAttribute("data-crime-name") || card.getAttribute("data-oc-name");
+		if (explicit?.trim()) return explicit.trim();
+		// Some native headers wrap the name together with chance, tier or timers.
+		// Match only a complete name inside a header, never prose, badges or role titles.
+		const names = new Set();
+		const headings = new Set();
+		for (const title of card.querySelectorAll(crimeNameSelector)) {
+			if (title.closest(NATIVE_CRIME) !== card || title.closest(`${NATIVE_ROLE_HEADER},${NATIVE_ROLE_BODY},.${JOIN_CUE_BADGE_CLASS}`) || !liveCardElementVisible(title)) continue;
+			const nativeNodes = Array.from(title.childNodes).filter(node =>
+				node.nodeType === Node.TEXT_NODE || (node.nodeType === Node.ELEMENT_NODE && !node.classList.contains(JOIN_CUE_BADGE_CLASS)));
+			const label = nativeNodes.map(node => node.textContent).join("").trim();
+			const texts = [label, ...nativeNodes.map(node => node.textContent)];
+			for (const text of texts) {
+				const name = catalogue?.[normalizeCrimeName(text)]?.name;
+				if (name) names.add(name);
+			}
+			if (label && label.length <= 100 && title.matches("h1,h2,h3,h4,h5,h6,[class*='panelTitle___'],[class*='scenarioName___'],[class*='crimeName___']") &&
+				nativeNodes.every(node => node.nodeType === Node.TEXT_NODE || !node.children.length)) headings.add(label);
+		}
+		if (names.size) return names.size === 1 ? [...names][0] : "";
+		return headings.size === 1 ? [...headings][0] : "";
+	};
+
+	const readLiveCprCards = () => {
+		if (!isForegroundOcView() || !state.active || !isOcCrimesPage()) return [];
+		const root = document.querySelector(OC_ROOT_SELECTOR) || document.querySelector(INLINE_SCOPE_SELECTOR);
+		if (!root) return [];
+		const phaseTabs = root.querySelectorAll("[role='tab'][aria-selected='true'], [aria-current='page']");
+		if ([...phaseTabs].some(tab => liveCardElementVisible(tab) &&
+			/^(?:planning|completed)$/i.test(tab.textContent.trim()))) return [];
+		const selectedId = getCurrentPageCrimeId();
+		const cards = new Map();
+		for (const card of root.querySelectorAll(NATIVE_CRIME)) {
+			const crimeId = card.getAttribute("data-oc-id");
+			if (!/^[1-9]\d*$/.test(crimeId) || (selectedId && crimeId !== selectedId) ||
+				isInsidePanel(card) || !liveCardElementVisible(card)) continue;
+			const status = card.closest("[data-oc-status]")?.getAttribute("data-oc-status") ||
+				card.closest("[data-crime-status]")?.getAttribute("data-crime-status") || card.getAttribute("data-status");
+			if (status && normalizeText(status) !== "recruiting") continue;
+			// Two visible copies can disagree during a Torn rerender. Avoid mixing lineups.
+			if (cards.has(crimeId)) {
+				cards.set(crimeId, null);
+				continue;
+			}
+			const slots = new Map();
+			for (const header of card.querySelectorAll(NATIVE_ROLE_HEADER)) {
+				if (header.closest(NATIVE_CRIME) !== card || !liveCardElementVisible(header)) continue;
+				const position = getRoleDisplayTitle(header).replace(/\s+/g, " ");
+				const key = normalizeRoleName(position);
+				if (!key) continue;
+				// Ambiguous repeated positions cannot be assigned an ordinal from DOM order.
+				if (slots.has(key)) {
+					slots.set(key, null);
+					continue;
+				}
+				const body = header.parentElement.querySelector(`:scope > ${NATIVE_ROLE_BODY}`);
+				let occupancy = "unknown";
+				if (body && liveCardElementVisible(body)) {
+					const occupant = getRoleOccupant(body, false, true);
+					const joins = [...body.querySelectorAll(`${NATIVE_JOIN_CONTAINER} ${NATIVE_JOIN_BUTTON}`)].filter(liveCardElementVisible);
+					const hasJoin = joins.length === 1;
+					if ((occupant?.id || occupant?.name) && !joins.length) occupancy = "occupied";
+					if (hasJoin && !occupant) occupancy = "open"; // Torn may disable Join while the viewer is already in another OC.
+				}
+				const chance = header.querySelector("[class*='successChance___']");
+				const value = chance && liveCardElementVisible(chance) ? chance.textContent.trim().match(/^(\d+(?:\.\d+)?)\s*%?$/) : null;
+				slots.set(key, { position, occupancy, cpr: occupancy === "open" ? getCprNumber(value?.[1]) ?? null : null });
+			}
+			const lineup = [...slots.values()].filter(Boolean);
+			if (!lineup.length) continue;
+			if (!status && !lineup.some(slot => slot.occupancy === "open") &&
+				!state.lastPayload?.queueSlotsByCrime?.[crimeId] && !state.lastPayload?.crimeSortInfoById?.[crimeId]) continue;
+			const crimeName = readLiveCrimeName(card, state.lastPayload?.liveCprCatalogue) ||
+				state.lastPayload?.crimeSortInfoById?.[crimeId]?.name || "";
+			cards.set(crimeId, { crimeId, crimeName, difficulty: crimeDifficulty(card, crimeId, [], crimeName) ?? null, slots: lineup });
+		}
+		return [...cards.values()].filter(Boolean);
 	};
 
 	const inspectRoleAvailability = (roleElement) => {
@@ -3185,15 +3354,16 @@
 			? { min: fallbackMin, max: fallbackMax } : undefined;
 	};
 
-	const formatCprBand = (slot, crime, cprRequirements) => {
-		const band = getSlotCprBand(slot, crime, cprRequirements);
+	const cprBandLabel = (band) => {
 		if (!band) return "CPR limits unavailable";
 		const { min, max } = band;
 		if (min === max) return `${min}% CPR`;
 		return max < 100 ? `${Math.round(min)}-${Math.round(max)}% CPR` : `${Math.round(min)}%+ CPR`;
 	};
+	const formatCprBand = (slot, crime, cprRequirements) =>
+		cprBandLabel(getSlotCprBand(slot, crime, cprRequirements));
 
-	const getMemberCprForSlot = (planner, memberId, crime, slot) => {
+	const getMemberCprForSlot = (planner, memberId, crime, slot, invalidValue = undefined) => {
 		const member = (planner?.members || []).find(
 			(item) =>
 				Number(item?.memberId || item?.playerId || item?.player_id || item?.id || 0) ===
@@ -3226,7 +3396,7 @@
 			const exact = entries.find(([name]) => name === position)
 				|| entries.find(([name]) => normalizeText(name) === normalizeText(position))
 				|| entries.find(([name]) => normalizeRoleName(name) === normalizeRoleName(position));
-			if (exact) return getCprNumber(exact[1]);
+			if (exact) return getCprNumber(exact[1]) ?? invalidValue;
 		}
 		// Search every spelling of the same OC for the specific position before
 		// permitting legacy generic CPR. A generic entry cannot hide an exact #2.
@@ -3236,7 +3406,7 @@
 			const generic = entries.find(([name]) => name === rawBaseRole)
 				|| entries.find(([name]) => normalizeText(name) === normalizeText(rawBaseRole))
 				|| entries.find(([name]) => normalizeRoleName(name) === baseRole);
-			if (generic) return getCprNumber(generic[1]);
+			if (generic) return getCprNumber(generic[1]) ?? invalidValue;
 		}
 		return undefined;
 	};
@@ -3275,9 +3445,85 @@
 		);
 	};
 
+	const evaluateCprSlot = (crime, slot, cpr, band) => {
+		const details = {
+			crimeId: crime.id || slot.crimeId,
+			crimeName: crime.name || slot.crimeName,
+			difficulty: crime.difficulty,
+			position: slot.position,
+			role: slot.role,
+			roleImpactLabel: slot.roleImpactLabel,
+			successChance: crime.recommendedSuccessChance,
+			cpr,
+		};
+		if (cpr === undefined) return { status: "missingCpr", slot: details };
+		const min = getCprNumber(band?.min);
+		const max = getCprNumber(band?.max);
+		if (min === undefined || max === undefined || min > max) return { status: "missingLimits", slot: details };
+		if (cpr < min || cpr > max) {
+			const limit = min === max ? `requires ${min}%` : cpr < min ? `needs ${min}%+` : `max ${max}%`;
+			return { status: "outside", slot: { ...details, reason: `CPR ${cpr}% · ${limit}` } };
+		}
+		details.cprBand = cprBandLabel(band);
+		return { status: "eligible", slot: details };
+	};
+
+	// Store only this member's CPR and the effective limits for each numbered
+	// position. Newly spawned instances share these rules, never their occupancy.
+	const buildLiveCprCatalogue = (planner, memberId, requirements) => {
+		const catalogue = Object.create(null);
+		const member = (planner.members || []).find(item =>
+			Number(item?.memberId || item?.playerId || item?.player_id || item?.id) === memberId);
+		const personalPlanner = { members: member ? [member] : [] };
+		for (const crime of [...(planner.catalogue || []), ...(planner.crimes || [])]) {
+			const key = normalizeCrimeName(crime?.name);
+			if (!key || catalogue[key] === null) continue;
+			const tier = Number(crime.difficulty) || undefined;
+			const entry = catalogue[key] ??= { name: crime.name, difficulty: tier, roles: Object.create(null) };
+			if (tier && entry.difficulty && entry.difficulty !== tier) {
+				catalogue[key] = null; // A name alone cannot identify these contradictory rules.
+				continue;
+			}
+			entry.difficulty ??= tier;
+			for (const slot of crime.slots || []) {
+				const position = slot.position || slot.role;
+				const roleKey = normalizeRoleName(position);
+				if (!roleKey || roleKey === "unknown") continue;
+				const previous = entry.roles[roleKey];
+				if (previous?.band) continue;
+				const band = getSlotCprBand(slot, crime, requirements);
+				if (previous && !band) continue;
+				entry.roles[roleKey] = {
+					position, role: slot.role || position, roleImpactLabel: slot.roleImpactLabel,
+					band,
+					// Null means the source explicitly recorded an invalid CPR. Only
+					// an absent observation may fall back to the native role's CPR.
+					cpr: getMemberCprForSlot(personalPlanner, memberId, crime, slot, null),
+				};
+			}
+		}
+		return catalogue;
+	};
+
+	const getLiveCprSlot = (payload, observed) => {
+		const catalogue = payload.liveCprCatalogue || {};
+		const key = normalizeCrimeName(observed.crimeName);
+		const entry = Object.hasOwn(catalogue, key) ? catalogue[key] : null;
+		const roleKey = normalizeRoleName(observed.position);
+		const tier = Number(observed.difficulty) || undefined;
+		const sameTier = !tier || !entry?.difficulty || tier === entry.difficulty;
+		const saved = sameTier && entry?.roles && Object.hasOwn(entry.roles, roleKey) ? entry.roles[roleKey] : null;
+		const crime = { id: observed.crimeId, name: observed.crimeName, difficulty: tier || entry?.difficulty };
+		const role = saved || { position: observed.position, role: observed.position };
+		const cpr = saved?.cpr === undefined ? getCprNumber(observed.cpr) : getCprNumber(saved.cpr);
+		if (!saved) return { status: "missingLimits", slot: { crimeId: crime.id, crimeName: crime.name, difficulty: crime.difficulty, position: role.position, role: role.role, cpr } };
+		return evaluateCprSlot(crime, role, cpr, saved.band);
+	};
+
 	const findCprEligibility = (planner, memberId, cprRequirements) => {
 		const eligibleSlots = [];
 		const ineligibleSlots = [];
+		const missingSlots = [];
 		let missingCprCount = 0;
 		let missingLimitsCount = 0;
 		let openSlotCount = 0;
@@ -3290,37 +3536,15 @@
 				if (slot.currentUserId || slot.currentUserName) continue;
 				openSlotCount += 1;
 				const cpr = getMemberCprForSlot(planner, memberId, crime, slot);
-				if (cpr === undefined) {
-					missingCprCount += 1;
-					continue;
-				}
 				const band = getSlotCprBand(slot, crime, cprRequirements);
-				if (!band) {
-					missingLimitsCount += 1;
-					continue;
+				const result = evaluateCprSlot(crime, slot, cpr, band);
+				if (result.status === "eligible") eligibleSlots.push(result.slot);
+				else if (result.status === "outside") ineligibleSlots.push(result.slot);
+				else {
+					missingSlots.push({ ...result.slot, status: result.status });
+					if (result.status === "missingCpr") missingCprCount += 1;
+					else missingLimitsCount += 1;
 				}
-				if (cpr < band.min || cpr > band.max) {
-					const limit = band.min === band.max ? `requires ${band.min}%`
-						: cpr < band.min ? `needs ${band.min}%+` : `max ${band.max}%`;
-					ineligibleSlots.push({
-						crimeId: crime.id || slot.crimeId,
-						position: slot.position,
-						role: slot.role,
-						reason: `CPR ${cpr}% · ${limit}`,
-					});
-					continue;
-				}
-				eligibleSlots.push({
-					crimeId: crime.id || slot.crimeId,
-					crimeName: crime.name || slot.crimeName,
-					difficulty: crime.difficulty,
-					position: slot.position,
-					role: slot.role,
-					roleImpactLabel: slot.roleImpactLabel,
-					cpr,
-					cprBand: formatCprBand(slot, crime, cprRequirements),
-					successChance: crime.recommendedSuccessChance,
-				});
 			}
 		}
 
@@ -3330,7 +3554,7 @@
 				String(a.crimeName || "").localeCompare(String(b.crimeName || "")) ||
 				String(a.position || "").localeCompare(String(b.position || ""))
 		);
-		return { eligibleSlots, ineligibleSlots, missingCprCount, missingLimitsCount, openSlotCount };
+		return { eligibleSlots, ineligibleSlots, missingSlots, missingCprCount, missingLimitsCount, openSlotCount };
 	};
 
 	const getProfileMemberIdentity = (profile) => {
@@ -3503,7 +3727,8 @@
 	};
 
 	const refreshEffectiveQueueLocks = () => {
-		const payload = state.lastPayload;
+		syncLiveCprView();
+		const payload = getEffectivePayload();
 		effectiveQueueLocks = new Map(Object.entries(payload?.queueLocks || {}));
 		effectiveQueueWarnings = new Map(Object.entries(payload?.queueWarnings || {}));
 		effectiveJoinedPlanningDoneAt = new Map(Object.entries(payload?.joinedPlanningDoneAtByCrime || {})
@@ -3687,6 +3912,7 @@
 			queueSlotsByCrime: getQueueSlotsByCrime(planner, recommendationMode),
 			joinedPlanningDoneAtByCrime: buildJoinedPlanningDoneAtByCrime(planner, recommendationMode),
 			crimeSortInfoById: Object.fromEntries((planner.crimes || []).map(crime => [String(crime.id), {
+				name: crime.name,
 				difficulty: crime.difficulty,
 				hasJoinedMembers: Array.isArray(crime.slots) && crime.slots.length
 					? crime.slots.some(slot => !!(slot.currentUserId || slot.currentUserName)) : undefined,
@@ -3703,6 +3929,9 @@
 			flexibleSlots,
 			cprEligibleSlots: cprEligibility.eligibleSlots,
 			cprIneligibleSlots: cprEligibility.ineligibleSlots,
+			cprMissingSlots: cprEligibility.missingSlots || [],
+			liveCprCatalogue: recommendationMode === "cpr" && hasCprProfile
+				? buildLiveCprCatalogue(planner, memberId, cprRequirements) : undefined,
 			cprIneligibleCount: cprEligibility.ineligibleSlots.length,
 			cprMissingCount: cprEligibility.missingCprCount,
 			cprMissingLimitsCount: cprEligibility.missingLimitsCount,
@@ -4284,7 +4513,7 @@
 	};
 
 	const renderResults = () => {
-		const payload = state.lastPayload;
+		const payload = getEffectivePayload();
 		if (!payload) return "";
 		if (payload.noPlan) {
 			const copy = getNoPlanCopy(payload);
@@ -4431,7 +4660,7 @@
 			state.profile?.name ||
 			"Askelads OC";
 		const headerName = collapsed
-			? `${memberName} - ${compactPanelSummary(state.lastPayload)}`
+			? `${memberName} - ${compactPanelSummary(getEffectivePayload())}`
 			: `OC Planner - ${memberName}`;
 		const statusText = plannerStatusText();
 		const stateTone = panelStateTone();
@@ -4459,7 +4688,7 @@
 			<div class="ocp-header">
 				<div class="ocp-title-group">
 					<div class="ocp-title-line">
-						<span class="ocp-state-dot ${escapeHtml(stateTone)}" title="${escapeHtml(statusText || compactPanelSummary(state.lastPayload))}"></span>
+						<span class="ocp-state-dot ${escapeHtml(stateTone)}" title="${escapeHtml(statusText || compactPanelSummary(getEffectivePayload()))}"></span>
 						<button type="button" class="ocp-title" aria-expanded="${!collapsed}" aria-controls="${PANEL_ID}-body" title="${escapeHtml(headerName)}">${escapeHtml(headerName)}</button>
 						<span class="ocp-version">v${escapeHtml(SCRIPT_VERSION)}</span>
 						${updateLink}
@@ -4547,7 +4776,7 @@
 			const getLinkRecommendation = () => {
 				const crimeId = String(link.dataset.ocpCrimeId || "");
 				if (link.dataset.ocpTargetKind === "cpr-crime") {
-					const eligibleRoles = (state.lastPayload?.cprEligibleSlots || []).filter(
+					const eligibleRoles = (getEffectivePayload()?.cprEligibleSlots || []).filter(
 						(slot) =>
 							String(slot.crimeId || "") === crimeId &&
 							!state.takenRecommendationKeys.has(getRecommendationKey(slot))
@@ -4669,17 +4898,20 @@
 
 	const startPageObserver = () => {
 		if (state.pageObserver || typeof MutationObserver !== "function" || !document.body) return;
+		const cardAttributes = ["data-oc-id", "data-crime-name", "data-oc-name", "data-tier", "data-difficulty", "data-status", "data-oc-status", "data-crime-status", "hidden", "aria-hidden"];
 		state.pageObserver = new MutationObserver((mutations) => {
 			if (!isForegroundOcView()) return;
 			const relevant = mutations.some((mutation) => {
 				const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
 				if (target?.closest(`[${ROLE_NOTICE_ATTRIBUTE}]`)) return false;
 				if (mutation.type !== "childList") {
+					if (["aria-selected", "aria-current"].includes(mutation.attributeName)) return !!target?.closest(OC_ROOT_SELECTOR);
 					if (!target?.closest(NATIVE_CRIME)) return false;
+					if (mutation.type === "characterData" && target.closest(`${NATIVE_ROLE_HEADER}, ${crimeNameSelector}`)) return true;
 					return !!target.closest(`${NATIVE_PLANNING_CLOCK}, ${NATIVE_PLANNING_PROGRESS}`) ||
 						(mutation.attributeName === "href" && !!target.closest(NATIVE_ROLE_BODY)) ||
 						(["disabled", "aria-disabled"].includes(mutation.attributeName) && target.matches(NATIVE_JOIN_BUTTON)) ||
-						mutation.attributeName === "data-oc-id";
+						cardAttributes.includes(mutation.attributeName);
 				}
 				return [...mutation.addedNodes, ...mutation.removedNodes].some(nodeTouchesOcDom) ||
 					(!isInsidePanel(target) && !!target?.closest(`${OC_ROOT_SELECTOR}, [data-crime-id], [data-crimeid], [data-oc-id], [class*='slot'], [class*='Slot']`));
@@ -4691,7 +4923,7 @@
 			subtree: true,
 			characterData: true,
 			attributes: true,
-			attributeFilter: ["style", "aria-valuenow", "aria-valuemin", "aria-valuemax", "aria-label", "value", "max", "data-progress", "href", "data-oc-id", "disabled", "aria-disabled"],
+			attributeFilter: ["style", "aria-valuenow", "aria-valuemin", "aria-valuemax", "aria-label", "value", "max", "data-progress", "href", "disabled", "aria-disabled", "aria-selected", "aria-current", ...cardAttributes],
 		});
 	};
 
